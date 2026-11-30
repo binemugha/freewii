@@ -6,6 +6,7 @@
 <title>Bowling — FreeWii</title>
 <style>
   * { box-sizing: border-box; }
+  .hide { display: none !important; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden; cursor: none;
     background: #080b17; color: #f8f5ec;
@@ -36,12 +37,29 @@
   .tenth .roll { width: 23px; }
   .total { height: 25px; display: grid; place-items: center; color: #fff; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
   #grand-total { width: 64px; display: grid; place-content: center; text-align: center; border-radius: 6px; background: #ffb45a; color: #1a1420; }
-  #grand-total small { font-size: 8px; font-weight: 900; letter-spacing: .16em; }
+  #grand-total small { max-width: 60px; overflow: hidden; font-size: 8px; font-weight: 900; letter-spacing: .12em; text-overflow: ellipsis; white-space: nowrap; }
   #grand-total b { font-size: 25px; line-height: 1.05; font-variant-numeric: tabular-nums; }
 
   #round { position: absolute; right: 30px; top: 108px; text-align: right; }
   #frame-label { color: #f8f5ec; font-size: 13px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
   #pins-label { margin-top: 3px; color: #7f8ca9; font-size: 12px; }
+
+  /* Multiplayer ladder — hidden until a second bowler joins the lobby. */
+  #players { position: absolute; left: 30px; top: 158px; display: none; flex-direction: column; gap: 5px; }
+  #players.on { display: flex; }
+  .pcard {
+    display: grid; grid-template-columns: 1fr auto 42px; align-items: center; gap: 10px;
+    min-width: 196px; padding: 7px 10px; border: 1px solid #ffffff14; border-left: 3px solid var(--player);
+    border-radius: 8px; background: #0c1122c9; backdrop-filter: blur(10px);
+  }
+  .pcard b { overflow: hidden; color: var(--player); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+  .pcard span { color: #7f8ca9; font-size: 9px; font-weight: 800; letter-spacing: .12em; }
+  .pcard strong { color: #f8f5ec; font-size: 15px; font-variant-numeric: tabular-nums; text-align: right; }
+  .pcard.active { border-color: var(--player); background: #16203ad9; box-shadow: 0 0 18px #ffffff10; }
+  .pcard.active span { color: var(--player); }
+  .pcard.winner { border-color: #ffb45a; }
+  .pcard.winner strong { color: #ffb45a; }
+  .pcard.away { opacity: .45; }
 
   #callout {
     position: absolute; left: 50%; top: 28%; transform: translate(-50%, -50%) scale(.92);
@@ -83,18 +101,47 @@
   #final-score { margin: 18px 0; color: #ffb45a; font-size: 64px; font-weight: 950; line-height: 1; }
   #final-score small { display: block; margin-bottom: 8px; color: #7f8ca9; font-size: 10px; letter-spacing: .2em; }
 
+  .lobby { width: min(480px, 92vw); margin: 20px auto 0; text-align: left; }
+  .lobby-title { margin-bottom: 8px; color: #77849e; font-size: 9px; font-weight: 900; letter-spacing: .22em; text-transform: uppercase; }
+  #lobby-names { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .name-row {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    border: 1px solid #ffffff14; border-left: 3px solid var(--player); border-radius: 8px; background: #ffffff07;
+  }
+  .name-row b { color: var(--player); font-size: 10px; font-weight: 900; letter-spacing: .08em; }
+  .name-row input {
+    width: 100%; min-width: 0; padding: 2px 0; border: none; border-bottom: 1px solid #ffffff1c;
+    background: none; color: #f8f5ec; font: inherit; font-size: 13px; outline: none;
+  }
+  .name-row input::placeholder { color: #5c6780; }
+  .name-row input:focus { border-bottom-color: var(--player); }
+  .final-standings { width: min(400px, 92vw); margin: 20px auto; display: flex; flex-direction: column; gap: 6px; }
+  .final-row {
+    display: grid; grid-template-columns: 1fr auto 54px; align-items: center; gap: 12px;
+    padding: 9px 12px; border: 1px solid #ffffff14; border-left: 3px solid var(--player);
+    border-radius: 8px; background: #ffffff07; text-align: left;
+  }
+  .final-row b { overflow: hidden; color: var(--player); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+  .final-row span { color: #7f8ca9; font-size: 9px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
+  .final-row strong { color: #f8f5ec; font-size: 22px; font-variant-numeric: tabular-nums; text-align: right; }
+  .final-row.winner { border-color: #ffb45a; background: #ffb45a12; }
+  .final-row.winner b, .final-row.winner strong { color: #ffb45a; }
+
   @media (max-width: 900px) {
     #scoreboard { gap: 2px; padding: 5px; transform: translateX(-50%) scale(.84); transform-origin: top center; }
     #brand { top: 90px; left: 20px; }
     #round { top: 90px; right: 20px; }
+    #players { left: 20px; top: 150px; }
     #keys { left: 20px; }
     #link { right: 20px; }
   }
   @media (max-width: 620px) {
     #brand, #round { display: none; }
     #scoreboard { transform: translateX(-50%) scale(.66); }
+    #players { left: 12px; top: 112px; transform: scale(.82); transform-origin: top left; }
     .how { grid-template-columns: 1fr; gap: 6px; }
     .how div { padding: 9px; }
+    #lobby-names { grid-template-columns: 1fr; }
     #keys { display: none; }
   }
 </style>
@@ -105,6 +152,7 @@
 <div id="hud">
   <div id="brand"><div class="kicker">FREEWII BOWLING CLUB</div><div class="name">MOONLIGHT <span>LANES</span></div></div>
   <div id="scoreboard"></div>
+  <div id="players"></div>
   <div id="round"><div id="frame-label">Frame 1 · Roll 1</div><div id="pins-label">10 pins standing</div></div>
   <div id="callout"></div>
   <div id="throw-ui">
@@ -119,16 +167,23 @@
 
 <div id="overlay">
   <div class="panel" id="panel">
-    <div class="eyebrow">Welcome to Moonlight Lanes</div>
-    <h1>Bowl<em>ing</em></h1>
-    <p>A full ten-frame game under the neon. Find your line, swing naturally, and let the pins fly.</p>
-    <div class="how">
-      <div><b>01 · Aim</b><span>Point your phone at the lane</span></div>
-      <div><b>02 · Swing</b><span>Faster swings add more power</span></div>
-      <div><b>03 · Score</b><span>Strikes and spares earn bonuses</span></div>
+    <div id="intro">
+      <div class="eyebrow">Welcome to Moonlight Lanes</div>
+      <h1>Bowl<em>ing</em></h1>
+      <p>Up to four phones share one lane. Bowlers take turns frame by frame — add your names below before the first roll.</p>
+      <div class="how">
+        <div><b>01 · Aim</b><span>Point your phone at the lane</span></div>
+        <div><b>02 · Swing</b><span>Faster swings add more power</span></div>
+        <div><b>03 · Score</b><span>Strikes and spares earn bonuses</span></div>
+      </div>
     </div>
-    <div class="cta">Press A or Space to play</div>
-    <div class="subcta">Desktop: move the mouse to aim, click or press Space to bowl · B returns to the menu</div>
+    <div class="lobby" id="lobby">
+      <div class="lobby-title">Player names</div>
+      <div id="lobby-names"></div>
+    </div>
+    <div class="cta" id="panel-cta">Press A or Space to play</div>
+    <div class="subcta" id="intro-tip">Mouse &amp; keyboard: move to aim, click or press Space to bowl · B returns to the launcher</div>
+    <div id="final" class="hide"></div>
   </div>
 </div>
 

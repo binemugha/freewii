@@ -1,10 +1,14 @@
 import * as THREE from '/vendor/three/three.module.js';
-import { consumeLaunchSplash } from '../../core/splash.js';
-import { createChannel } from '../../core/channel.js';
+import { consumeLaunchSplash, goHome } from '../../core/splash.js';
+import { Pointer } from '../../core/pointer.js';
+import { AudioEngine } from '../../core/audio.js';
+import { GameLink } from '../../core/net.js';
+import { saveSensitivity, loadSensitivity } from '../../core/calibration.js';
 import { SwingDetector } from '../../core/gesture.js';
 import { clamp } from '../../core/orientation.js';
 import {
-  BowlingGame, LANE_HALF, BALL_RADIUS, START_Z, HEAD_PIN_Z,
+  BowlingGame, BowlingMatch, LANE_HALF, BALL_RADIUS, START_Z, HEAD_PIN_Z,
+  MAX_PLAYERS, defaultPlayerName, isUpwardSwing,
 } from './logic.js';
 
 consumeLaunchSplash();
@@ -282,8 +286,148 @@ function updateConfetti(dt) {
   }
 }
 
-const game = new BowlingGame({ onEvent: handleEvent });
-const swing = new SwingDetector({ onThreshold: 110, offThreshold: 55, minTravel: 18, maxMs: 650 });
+const match = new BowlingMatch({ onEvent: handleEvent });
+const previewGame = new BowlingGame();
+const audio = new AudioEngine();
+const PLAYER_COLORS = ['#3c8cf0', '#ff5f6d', '#7ed957', '#ffd166'];
+const cssTint = (slot) => PLAYER_COLORS[slot % PLAYER_COLORS.length];
+const inputs = new Map();
+
+/** One lane, one visible rack: the bowler whose turn it is owns the scene. */
+function currentGame() {
+  return match.activePlayer()?.game
+    || match.players.get(match.standings()[0]?.slot)?.game
+    || previewGame;
+}
+
+function inputFor(slot) {
+  let input = inputs.get(slot);
+  if (!input) {
+    const pointer = new Pointer({});
+    pointer.sensitivity = (slot === 0 ? loadSensitivity() : null) ?? 1;
+    pointer.setViewport(window.innerWidth, window.innerHeight);
+    input = {
+      pointer,
+      lastSampleAt: 0,
+      swing: new SwingDetector({ onThreshold: 110, offThreshold: 55, minTravel: 18, maxMs: 650 }),
+    };
+    inputs.set(slot, input);
+  }
+  return input;
+}
+
+function occupiedSlots() {
+  return (link.slots || [])
+    .map((slot, index) => ({ slot: index, occupied: slot.occupied }))
+    .filter((entry) => entry.occupied)
+    .map((entry) => entry.slot);
+}
+
+function pollInputs(now) {
+  const activeSlot = match.activeSlot ?? 0;
+  for (const [slot, input] of inputs) {
+    if (input.pointer.live && now - input.pointer.lastSeen > 500) input.pointer.live = false;
+    if (slot === activeSlot && !input.pointer.live && mouse.active) {
+      input.pointer.setFromMouse(mouse.x, mouse.y);
+    }
+    input.pointer.sampleAt(now);
+  }
+  return inputFor(activeSlot).pointer.position;
+}
+
+function handleA(slot) {
+  audio.unlock();
+  if (!match.started || match.isComplete()) {
+    startGame();
+    return;
+  }
+  if (slot === match.activeSlot && !inputFor(slot).pointer.live) desktopThrow();
+}
+
+const mouse = { x: 0.5, y: 0.5, active: false };
+window.addEventListener('mousemove', (e) => {
+  mouse.x = e.clientX / window.innerWidth;
+  mouse.y = e.clientY / window.innerHeight;
+  mouse.active = true;
+});
+window.addEventListener('pointerdown', (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  if (Number.isFinite(e.clientX)) {
+    mouse.x = e.clientX / window.innerWidth;
+    mouse.y = e.clientY / window.innerHeight;
+    mouse.active = true;
+  }
+  handleA(0);
+});
+window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  const key = e.key.toLowerCase();
+  if (e.key === ' ' || e.key === 'Enter') {
+    e.preventDefault();
+    handleA(0);
+  } else if (key === 'b' || e.key === 'Escape') {
+    goHome(audio);
+  } else if (key === 'c' || key === 'r') {
+    inputFor(match.activeSlot ?? 0).pointer.recentre();
+  } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    e.preventDefault();
+    const slot = match.activeSlot ?? 0;
+    const input = inputFor(slot);
+    const step = e.key === 'ArrowRight' ? 1.12 : 1 / 1.12;
+    input.pointer.sensitivity = clamp(input.pointer.sensitivity * step, 0.2, 6);
+    if (slot === 0) saveSensitivity(input.pointer.sensitivity);
+  } else if (key === 'd') {
+    $('debug').classList.toggle('on');
+  }
+});
+
+const link = new GameLink({
+  onOrientation: (sample, slot) => {
+    const now = performance.now();
+    const input = inputFor(slot);
+    const dt = input.lastSampleAt ? clamp((now - input.lastSampleAt) / 1000, 1 / 240, 0.1) : 1 / 60;
+    input.lastSampleAt = now;
+    input.pointer.update(sample, dt, now);
+    const swing = input.swing.update(input.pointer.rateDps, dt, now);
+
+    if (!started || slot !== match.activeSlot) return;
+    const player = match.activePlayer();
+    if (!player) return;
+    const game = player.game;
+    if (game.state === 'ready') {
+      shownPower = clamp(Math.hypot(input.pointer.rateDps.yaw, input.pointer.rateDps.pitch) / 430, 0, 1);
+    }
+    if (!swing || game.state !== 'ready' || !isUpwardSwing(swing.angle)) return;
+    const power = clamp((swing.peak - 60) / 370, 0.2, 1);
+    const spin = clamp(Math.cos(swing.angle) * 0.85, -1, 1);
+    shownPower = power;
+    game.throwBall({ power, aim: game.aim, spin });
+  },
+  onCommand: (cmd, slot) => {
+    if (cmd.type === 'button' && cmd.button === 'A') handleA(slot);
+    else if (cmd.type === 'button' && cmd.button === 'B') goHome(audio);
+    else if (cmd.type === 'calibrate' || cmd.type === 'recentre') inputFor(slot).pointer.recentre();
+    else if (cmd.type === 'name') {
+      match.setPlayerName(slot, cmd.name);
+      syncLobby();
+      syncHud();
+    } else if (cmd.type === 'speed') {
+      const input = inputFor(slot);
+      input.pointer.sensitivity = clamp(input.pointer.sensitivity * (cmd.factor || 1), 0.2, 6);
+      if (slot === 0) saveSensitivity(input.pointer.sensitivity);
+    }
+  },
+  onPresence: () => {
+    const dot = $('dot');
+    const on = occupiedSlots().length > 0;
+    if (dot) dot.classList.toggle('on', on);
+    match.syncPresence(occupiedSlots());
+    syncLobby();
+    syncLinkLabel();
+    syncHud();
+  },
+});
+
 let started = false;
 let round = 0;
 let shownPower = 0;
@@ -294,82 +438,67 @@ let fps = 0;
 let frames = 0;
 let fpsMark = performance.now();
 
-const channel = createChannel({
-  onA: () => {
-    if (!started || game.state === 'complete') startGame();
-    else if (!channel.pointer.live) desktopThrow();
-  },
-  onSample: (_sample, dt, now) => {
-    const result = swing.update(channel.pointer.rateDps, dt, now);
-    if (started && game.state === 'ready') {
-      shownPower = clamp(Math.hypot(channel.pointer.rateDps.yaw, channel.pointer.rateDps.pitch) / 430, 0, 1);
-    }
-    if (!result || !started || game.state !== 'ready') return;
-    const power = clamp((result.peak - 60) / 370, 0.2, 1);
-    const spin = clamp(Math.cos(result.angle) * 0.85, -1, 1);
-    shownPower = power;
-    game.throwBall({ power, aim: game.aim, spin });
-  },
+audio.register('bowl-release', (engine, { power = 0.8 } = {}) => {
+  engine.noise({ dur: 0.2, gain: 0.12, type: 'bandpass', freq: 500, sweepTo: 1500, q: 1.1 });
+  engine.tone({ freq: 100 + power * 50, slideTo: 65, dur: 0.16, type: 'sine', gain: 0.16 });
 });
-
-channel.audio.register('bowl-release', (audio, { power = 0.8 } = {}) => {
-  audio.noise({ dur: 0.2, gain: 0.12, type: 'bandpass', freq: 500, sweepTo: 1500, q: 1.1 });
-  audio.tone({ freq: 100 + power * 50, slideTo: 65, dur: 0.16, type: 'sine', gain: 0.16 });
+audio.register('bowl-pins', (engine, { speed = 8 } = {}) => {
+  engine.noise({ dur: 0.15, gain: clamp(speed / 35, 0.1, 0.32), type: 'bandpass', freq: 1350, sweepTo: 420, q: 0.7 });
+  engine.tone({ freq: 180, slideTo: 75, dur: 0.12, type: 'triangle', gain: 0.12 });
 });
-channel.audio.register('bowl-pins', (audio, { speed = 8 } = {}) => {
-  audio.noise({ dur: 0.15, gain: clamp(speed / 35, 0.1, 0.32), type: 'bandpass', freq: 1350, sweepTo: 420, q: 0.7 });
-  audio.tone({ freq: 180, slideTo: 75, dur: 0.12, type: 'triangle', gain: 0.12 });
+audio.register('bowl-strike', (engine) => {
+  [523, 659, 784, 1047].forEach((freq, i) => engine.tone({ freq, dur: 0.28, type: 'triangle', gain: 0.13, delay: i * 0.075 }));
 });
-channel.audio.register('bowl-strike', (audio) => {
-  [523, 659, 784, 1047].forEach((freq, i) => audio.tone({ freq, dur: 0.28, type: 'triangle', gain: 0.13, delay: i * 0.075 }));
+audio.register('bowl-spare', (engine) => {
+  engine.tone({ freq: 440, dur: 0.18, type: 'triangle', gain: 0.12 });
+  engine.tone({ freq: 660, dur: 0.3, type: 'triangle', gain: 0.14, delay: 0.1 });
 });
-channel.audio.register('bowl-spare', (audio) => {
-  audio.tone({ freq: 440, dur: 0.18, type: 'triangle', gain: 0.12 });
-  audio.tone({ freq: 660, dur: 0.3, type: 'triangle', gain: 0.14, delay: 0.1 });
-});
-channel.audio.register('bowl-gutter', (audio) => {
-  audio.tone({ freq: 180, slideTo: 75, dur: 0.4, type: 'sine', gain: 0.13 });
+audio.register('bowl-gutter', (engine) => {
+  engine.tone({ freq: 180, slideTo: 75, dur: 0.4, type: 'sine', gain: 0.13 });
 });
 
 function handleEvent(event) {
   if (event.type === 'throw') {
-    channel.audio.play('bowl-release', { power: event.power });
-    channel.feedback({ type: 'launch' });
+    audio.play('bowl-release', { power: event.power });
+    link.feedback({ type: 'launch', slot: event.slot });
     $('callout').classList.remove('on');
   } else if (event.type === 'pin') {
     shake = Math.min(0.18, shake + 0.055);
     const now = performance.now();
     if (now - lastPinSound > 65) {
-      channel.audio.play('bowl-pins', { speed: event.speed });
+      audio.play('bowl-pins', { speed: event.speed });
       lastPinSound = now;
     }
   } else if (event.type === 'gutter') {
-    channel.audio.play('bowl-gutter');
+    audio.play('bowl-gutter');
   } else if (event.type === 'result') {
     syncHud();
+    const prefix = namePrefix(match.players.get(event.slot));
     if (event.kind === 'strike') {
-      showCallout('STRIKE!', 'THAT’S ALL TEN');
-      channel.audio.play('bowl-strike');
-      channel.feedback({ type: 'slice', combo: 4 });
+      showCallout(`${prefix}STRIKE!`, 'THAT’S ALL TEN');
+      audio.play('bowl-strike');
+      link.feedback({ type: 'slice', combo: 4, slot: event.slot });
       celebrate();
     } else if (event.kind === 'spare') {
-      showCallout('SPARE!', 'CLEANED UP');
-      channel.audio.play('bowl-spare');
-      channel.feedback({ type: 'slice', combo: 2 });
+      showCallout(`${prefix}SPARE!`, 'CLEANED UP');
+      audio.play('bowl-spare');
+      link.feedback({ type: 'slice', combo: 2, slot: event.slot });
       celebrate();
     } else if (event.kind === 'gutter') {
-      showCallout('GUTTER', 'SHAKE IT OFF');
+      showCallout(`${prefix}GUTTER`, 'SHAKE IT OFF');
     } else if (event.knocked === 0) {
-      showCallout('NO PINS', 'TRY A NEW LINE');
+      showCallout(`${prefix}NO PINS`, 'TRY A NEW LINE');
     } else {
-      showCallout(`${event.knocked} PIN${event.knocked === 1 ? '' : 'S'}`, `${event.remaining} LEFT STANDING`);
+      showCallout(`${prefix}${event.knocked} PIN${event.knocked === 1 ? '' : 'S'}`, `${event.remaining} LEFT STANDING`);
     }
     if (event.complete) {
       const completedRound = round;
       setTimeout(() => {
-        if (completedRound === round && game.state === 'complete') showFinalScore();
+        if (completedRound === round && match.isComplete()) showFinalScore();
       }, 1350);
     }
+  } else {
+    syncHud();
   }
 }
 
@@ -382,6 +511,27 @@ function showCallout(title, subtitle) {
   $('callout').classList.add('on');
   calloutTimer = setTimeout(() => $('callout').classList.remove('on'), 1500);
 }
+
+function syncLinkLabel() {
+  const occupied = occupiedSlots();
+  if (occupied.length === 0) {
+    $('link-t').textContent = match.players.size ? 'players waiting' : 'no remote connected';
+    return;
+  }
+  if (occupied.length === 1) {
+    const slot = occupied[0];
+    const input = inputFor(slot);
+    const streaming = performance.now() - input.lastSampleAt < 2000;
+    const name = match.getName(slot);
+    $('link-t').textContent = streaming ? `${name} connected` : `${name} paired · no motion yet`;
+    return;
+  }
+  $('link-t').textContent = occupied.map((slot) => {
+    const streaming = performance.now() - inputFor(slot).lastSampleAt < 2000;
+    return `${match.getName(slot)}${streaming ? '' : ' (no motion)'}`;
+  }).join(' · ');
+}
+setInterval(syncLinkLabel, 1000);
 
 function buildScoreboard() {
   const board = $('scoreboard');
@@ -415,7 +565,69 @@ function marksFor(rolls, tenth) {
   return marks;
 }
 
+function finalStandings() {
+  const standings = match.standings();
+  return standings.filter((standing) => standing.present || standing.virtual);
+}
+
+function focusPlayer() {
+  if (match.isComplete()) {
+    const leader = finalStandings()[0] || match.standings()[0];
+    return leader ? match.players.get(leader.slot) : null;
+  }
+  return match.activePlayer() || match.players.get(match.standings()[0]?.slot) || null;
+}
+
+function namePrefix(player) {
+  if (!player) return '';
+  const named = player.name !== defaultPlayerName(player.slot);
+  return match.players.size > 1 || named ? `${player.name} · ` : '';
+}
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = String(text);
+  return el;
+}
+
+function syncPlayers(standings, focusSlot) {
+  const board = $('players');
+  if (!board) return;
+  if (standings.length < 2) {
+    board.classList.remove('on');
+    board.replaceChildren();
+    return;
+  }
+  const complete = match.isComplete();
+  const winnerSlot = finalStandings()[0]?.slot;
+  board.classList.add('on');
+  board.replaceChildren(...standings.map((standing) => {
+    const card = element('div', 'pcard'
+      + (!complete && standing.slot === focusSlot ? ' active' : '')
+      + (complete && standing.slot === winnerSlot ? ' winner' : '')
+      + (standing.present || standing.virtual ? '' : ' away'));
+    card.style.setProperty('--player', cssTint(standing.slot));
+    card.append(
+      element('b', '', standing.name),
+      element('span', '', standing.complete ? 'DONE' : `F${standing.frame + 1}`),
+      element('strong', '', standing.total),
+    );
+    return card;
+  }));
+}
+
 function syncHud() {
+  const standings = match.standings();
+  const focus = focusPlayer();
+  const game = focus?.game || null;
+  if (!game) {
+    $('frame-label').textContent = 'Waiting for players';
+    $('pins-label').textContent = 'Connect up to four phones';
+    syncPlayers(standings, null);
+    return;
+  }
+
   const score = game.score();
   const frameElements = $('scoreboard').querySelectorAll('.frame');
   frameElements.forEach((el, index) => {
@@ -432,22 +644,73 @@ function syncHud() {
     }
     el.querySelector('.total').textContent = score.totals[index] ?? '';
   });
+  const prefix = namePrefix(focus);
+  const totalLabel = $('grand-total').querySelector('small');
+  totalLabel.textContent = match.players.size > 1 || focus.name !== defaultPlayerName(focus.slot)
+    ? focus.name
+    : 'TOTAL';
   $('grand-total').querySelector('b').textContent = score.total;
 
-  if (game.state === 'complete') {
-    $('frame-label').textContent = 'Game complete';
+  if (match.isComplete()) {
+    $('frame-label').textContent = `Winner · ${focus.name}`;
+    $('pins-label').textContent = `Final score · ${score.total}`;
+  } else if (game.state === 'complete') {
+    $('frame-label').textContent = `${focus.name} complete`;
     $('pins-label').textContent = `Final score · ${score.total}`;
   } else {
-    $('frame-label').textContent = `Frame ${game.frame + 1} · Roll ${game.frames[game.frame].length + 1}`;
+    $('frame-label').textContent = `${prefix}Frame ${game.frame + 1} · Roll ${game.frames[game.frame].length + 1}`;
     $('pins-label').textContent = `${game.standingCount()} pin${game.standingCount() === 1 ? '' : 's'} standing`;
   }
+  syncPlayers(standings, focus.slot);
+}
+
+function syncLobby() {
+  const host = $('lobby-names');
+  if (!host) return;
+  const occupied = occupiedSlots();
+  const slots = (occupied.length ? occupied : [0]).slice(0, MAX_PLAYERS);
+  host.replaceChildren(...slots.map((slot) => {
+    const row = element('label', 'name-row');
+    row.style.setProperty('--player', cssTint(slot));
+    const input = element('input');
+    input.dataset.slot = String(slot);
+    input.maxLength = 14;
+    input.placeholder = defaultPlayerName(slot);
+    input.value = match.getName(slot) === defaultPlayerName(slot) ? '' : match.getName(slot);
+    input.addEventListener('input', () => {
+      match.setPlayerName(slot, input.value);
+      syncHud();
+      syncLinkLabel();
+    });
+    input.addEventListener('change', () => { input.value = match.getName(slot); });
+    row.append(element('b', '', `P${slot + 1}`), input);
+    return row;
+  }));
+}
+
+function applyLobbyNames() {
+  const inputs = $('lobby-names')?.querySelectorAll('input[data-slot]') || [];
+  for (const input of inputs) match.setPlayerName(Number(input.dataset.slot), input.value);
+}
+
+function restorePanel() {
+  $('intro')?.classList.remove('hide');
+  $('lobby')?.classList.remove('hide');
+  $('panel-cta')?.classList.remove('hide');
+  $('intro-tip')?.classList.remove('hide');
+  $('final')?.classList.add('hide');
 }
 
 function startGame() {
+  applyLobbyNames();
   round += 1;
-  game.reset();
+  match.reset();
+  match.addPlayers(occupiedSlots());
+  if (match.players.size === 0) match.ensurePlayer(0, { virtual: true });
+  match.start();
   started = true;
   shownPower = 0;
+  restorePanel();
   $('overlay').classList.add('hide');
   $('callout').classList.remove('on');
   for (const p of confetti) scene.remove(p.mesh);
@@ -456,23 +719,58 @@ function startGame() {
 }
 
 function desktopThrow() {
-  if (!started || game.state !== 'ready') return;
+  const player = match.activePlayer();
+  if (!started || !player || player.game.state !== 'ready') return;
   shownPower = 0.82;
-  game.throwBall({ power: 0.82, aim: game.aim, spin: 0 });
+  player.game.throwBall({ power: 0.82, aim: player.game.aim, spin: 0 });
 }
 
 function showFinalScore() {
-  const score = game.score().total;
-  const best = Math.max(score, Number(localStorage.getItem('bowling.best') || 0));
+  const standings = finalStandings();
+  const winningScore = standings[0]?.total ?? 0;
+  const best = Math.max(winningScore, Number(localStorage.getItem('bowling.best') || 0));
   localStorage.setItem('bowling.best', String(best));
-  $('panel').innerHTML = `<div class="eyebrow">Ten frames complete</div><h1>Nice <em>Roll</em></h1>
-    <div id="final-score"><small>FINAL SCORE</small>${score}</div>
-    <p>${score >= 200 ? 'A masterful night at Moonlight Lanes.' : score >= 120 ? 'The pins know your name. Come back for 200.' : 'Find your line and the strikes will come.'}<br>Personal best: <strong>${best}</strong></p>
-    <div class="cta">Press A or Space to play again</div><div class="subcta">B returns to the games menu</div>`;
+
+  $('intro').classList.add('hide');
+  $('lobby').classList.add('hide');
+  $('panel-cta').classList.add('hide');
+  $('intro-tip').classList.add('hide');
+  const final = $('final');
+  const heading = element('h1', '', 'Nice ');
+  heading.append(element('em', '', 'Roll'));
+  const scoreBoard = element('div', 'final-standings');
+  standings.forEach((standing, index) => {
+    const row = element('div', `final-row${index === 0 ? ' winner' : ''}`);
+    row.style.setProperty('--player', cssTint(standing.slot));
+    row.append(
+      element('b', '', standing.name),
+      element('span', '', standing.complete
+        ? '10 frames'
+        : standing.present || standing.virtual ? `F${standing.frame + 1}` : 'disconnected'),
+      element('strong', '', standing.total),
+    );
+    scoreBoard.appendChild(row);
+  });
+  const summary = element('p', '', winningScore >= 200
+    ? 'A masterful night at Moonlight Lanes.'
+    : winningScore >= 120 ? 'The pins know your name. Come back for 200.'
+      : 'Find your line and the strikes will come.');
+  const bestLine = element('div', 'subcta', `Best score on this computer: ${best}`);
+  final.replaceChildren(
+    element('div', 'eyebrow', 'Ten frames complete'),
+    heading,
+    scoreBoard,
+    summary,
+    bestLine,
+    element('div', 'cta', 'Press A or Space to play again'),
+    element('div', 'subcta', 'B returns to the launcher'),
+  );
+  final.classList.remove('hide');
   $('overlay').classList.remove('hide');
 }
 
 function syncScene(now, dt) {
+  const game = currentGame();
   ballGroup.position.set(game.ball.x, game.ball.gutter ? -0.08 : BALL_RADIUS, game.ball.z);
   ballGroup.rotation.x = -game.ball.distance / BALL_RADIUS;
   ballGroup.rotation.z = -game.ball.x * 0.35;
@@ -526,7 +824,7 @@ function resize() {
   renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  channel.pointer.setViewport(width, height);
+  for (const input of inputs.values()) input.pointer.setViewport(width, height);
 }
 window.addEventListener('resize', resize);
 
@@ -543,10 +841,16 @@ function frame(now) {
     fpsMark = now;
   }
 
-  const pointer = channel.poll(now);
-  if (started && game.state === 'ready') game.aim = clamp((pointer.x - 0.5) * 2, -1, 1);
+  const pointer = pollInputs(now);
+  const game = currentGame();
+  const active = match.activePlayer();
+  if (started && active && active.game.state === 'ready') {
+    active.game.aim = clamp((pointer.x - 0.5) * 2, -1, 1);
+  }
   game.update(dt);
-  if (game.state === 'ready' && !swing.active) shownPower *= Math.max(0, 1 - dt * 4);
+  if (game.state === 'ready' && !inputFor(match.activeSlot ?? 0).swing.active) {
+    shownPower *= Math.max(0, 1 - dt * 4);
+  }
   $('power').style.width = `${Math.round(shownPower * 100)}%`;
   $('instruction').textContent = game.state === 'rolling' ? 'Ball in motion' : 'Point to aim · Swing to bowl';
   syncScene(now, dt);
@@ -555,26 +859,33 @@ function frame(now) {
 
 setInterval(() => {
   if (!$('debug').classList.contains('on')) return;
+  const game = currentGame();
+  const active = match.activePlayer();
+  const input = inputFor(match.activeSlot ?? 0);
   $('debug').textContent = [
+    `turn       ${active ? active.name : '—'} (slot ${match.activeSlot ?? '—'})`,
     `state      ${game.state}`,
     `frame      ${game.frame + 1} · rolls ${game.frames[game.frame].join(', ') || '—'}`,
     `score      ${game.score().total}`,
     `aim        ${game.aim.toFixed(2)}`,
     `ball       ${game.ball.x.toFixed(2)}, ${game.ball.z.toFixed(2)}${game.ball.gutter ? ' · gutter' : ''}`,
     `pins       ${game.standingCount()} standing`,
-    `gyro map   ${channel.pointer.describeMap()}`,
-    `sensor     ${channel.link.rate.toFixed(0)} Hz`,
+    `gyro map   ${input.pointer.describeMap()}`,
+    `sensor     ${link.rate.toFixed(0)} Hz`,
     `fps        ${fps.toFixed(0)}`,
   ].join('\n');
 }, 250);
 
 buildScoreboard();
 resize();
+syncLobby();
+syncLinkLabel();
 syncHud();
-channel.audio.unlock();
+audio.unlock();
 requestAnimationFrame(frame);
 
 window.__freewii = {
-  game, channel, scene, camera, renderer, startGame, desktopThrow, syncScene,
+  match, link, previewGame, scene, camera, renderer, startGame, desktopThrow, syncScene,
+  game: currentGame,
   fps: () => fps,
 };

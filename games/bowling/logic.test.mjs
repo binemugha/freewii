@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BowlingGame, calculateScore, makeRack } from './logic.js';
+import { BowlingGame, BowlingMatch, calculateScore, isUpwardSwing, makeRack } from './logic.js';
 
 function roll(game, options) {
   game.throwBall(options);
@@ -12,6 +12,13 @@ function roll(game, options) {
   assert.ok(guard < 1200, 'throw settled');
   return game.lastThrow;
 }
+
+test('only an upward swing can release the ball', () => {
+  assert.equal(isUpwardSwing(-Math.PI / 2), true, 'down-to-up');
+  assert.equal(isUpwardSwing(-Math.PI / 4), true, 'diagonal upward');
+  assert.equal(isUpwardSwing(Math.PI / 2), false, 'up-to-down');
+  assert.equal(isUpwardSwing(0), false, 'purely horizontal');
+});
 
 test('a rack has ten pins in four staggered rows', () => {
   const pins = makeRack();
@@ -122,4 +129,111 @@ test('a rolling ball cannot be thrown twice', () => {
   const game = new BowlingGame();
   assert.ok(game.throwBall());
   assert.equal(game.throwBall(), null);
+});
+
+function matchWith(slots) {
+  const match = new BowlingMatch();
+  match.addPlayers(slots);
+  match.start();
+  return match;
+}
+
+function rollActive(match, knocked) {
+  const player = match.activePlayer();
+  assert.ok(player, 'a player should have the floor');
+  player.game.recordRoll(knocked);
+  return player;
+}
+
+test('a match waits between rolls and rotates after each finished frame', () => {
+  const match = matchWith([0, 1]);
+  assert.equal(match.activeSlot, 0);
+  rollActive(match, 3);
+  assert.equal(match.activeSlot, 0, 'an open first roll keeps the floor');
+  rollActive(match, 6);
+  assert.equal(match.activeSlot, 1);
+  assert.deepEqual(match.players.get(0).game.frames[0], [3, 6]);
+
+  rollActive(match, 10);
+  assert.equal(match.activeSlot, 0, 'a strike rotates immediately');
+  assert.deepEqual(match.players.get(1).game.frames[0], [10]);
+});
+
+test('four players complete all-fives games in frame-by-frame order', () => {
+  const match = matchWith([0, 1, 2, 3]);
+  const order = [];
+  let guard = 0;
+  while (!match.isComplete() && guard < 100) {
+    const player = rollActive(match, 5);
+    order.push(player.slot);
+    guard += 1;
+  }
+  assert.equal(guard, 84);
+  assert.deepEqual(order.slice(0, 8), [0, 0, 1, 1, 2, 2, 3, 3]);
+  assert.equal(match.activeSlot, null);
+  assert.deepEqual(match.standings().map((player) => player.total), [150, 150, 150, 150]);
+});
+
+test('a phone joining between frames enters the next rotation', () => {
+  const match = matchWith([0]);
+  rollActive(match, 4);
+  match.syncPresence([0, 2]);
+  assert.ok(match.players.has(2));
+  rollActive(match, 6);
+  assert.equal(match.activeSlot, 2, 'the new player bowls after the open frame');
+});
+
+test('an unavailable player is skipped and resumes after reconnecting', () => {
+  const match = matchWith([0, 1]);
+  match.syncPresence([1]);
+  assert.equal(match.activeSlot, 1);
+  rollActive(match, 4);
+  rollActive(match, 5);
+  assert.equal(match.activeSlot, 1, 'the only available bowler keeps playing');
+
+  match.syncPresence([0, 1]);
+  assert.equal(match.activeSlot, 0, 'reconnecting resumes at the next frame boundary');
+});
+
+test('a bowler who disconnects mid-frame hands the floor to the next phone', () => {
+  const match = matchWith([0, 1, 2]);
+  rollActive(match, 4);
+  match.syncPresence([1, 2]);
+  assert.equal(match.activeSlot, 1, 'player 0 cannot hold the turn while away');
+});
+
+test('a restart with no phones falls back to one desktop bowler', () => {
+  const match = matchWith([0, 1]);
+  match.syncPresence([]);
+  match.reset();
+  match.start();
+  assert.equal(match.activeSlot, 0);
+  assert.equal(match.players.get(0).virtual, true);
+});
+
+test('a disconnected bowler does not hold the match open forever', () => {
+  const match = matchWith([0, 1]);
+  match.syncPresence([1]);
+  let guard = 0;
+  while (!match.isComplete() && guard < 30) {
+    rollActive(match, 10);
+    guard += 1;
+  }
+  assert.equal(guard, 12, 'the remaining bowler can finish all ten frames');
+  assert.equal(match.isComplete(), true);
+});
+
+test('player names are kept per slot, cleaned, and survive a reset', () => {
+  const match = matchWith([0, 1]);
+  assert.deepEqual(match.standings().map((p) => p.name), ['P1', 'P2']);
+
+  match.setPlayerName(0, '  Ada   Lovelace  ');
+  match.setPlayerName(1, '<b>Grace</b>');
+  assert.equal(match.players.get(0).name, 'Ada Lovelace');
+  assert.equal(match.players.get(1).name, 'Grace');
+  assert.equal(match.setPlayerName(9, 'nope'), null);
+
+  match.reset();
+  match.start();
+  assert.deepEqual(match.standings().map((p) => p.name), ['Ada Lovelace', 'Grace']);
 });

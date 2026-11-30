@@ -4,8 +4,29 @@ export const PIN_RADIUS = 0.22;
 export const START_Z = 7;
 export const HEAD_PIN_Z = -17;
 export const BACK_Z = -24;
+export const MAX_PLAYERS = 4;
+export const MAX_NAME_LENGTH = 14;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+export function isUpwardSwing(angle) {
+  return Math.sin(angle) < 0;
+}
+
+export function defaultPlayerName(slot) {
+  return `P${slot + 1}`;
+}
+
+/** Names are displayed with textContent, but strip markup and collapse stray whitespace. */
+export function cleanPlayerName(value, slot) {
+  const name = String(value ?? '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_NAME_LENGTH);
+  return name || defaultPlayerName(slot);
+}
 
 export function makeRack() {
   const pins = [];
@@ -291,5 +312,166 @@ export class BowlingGame {
 
   score() {
     return calculateScore(this.frames);
+  }
+}
+
+export class BowlingMatch {
+  constructor({ onEvent = () => {} } = {}) {
+    this.onEvent = onEvent;
+    this.players = new Map();
+    this.names = new Map();
+    this.started = false;
+    this.activeSlot = null;
+  }
+
+  /** Names live outside the player roster so they survive a reset/reconnect. */
+  getName(slot) {
+    return this.names.get(slot) || defaultPlayerName(slot);
+  }
+
+  setName(slot, value) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return null;
+    const name = cleanPlayerName(value, slot);
+    this.names.set(slot, name);
+    const player = this.players.get(slot);
+    if (player) player.name = name;
+    return name;
+  }
+
+  setPlayerName(slot, value) {
+    const name = this.setName(slot, value);
+    if (name !== null) this.onEvent({ type: 'name', slot, name });
+    return name;
+  }
+
+  ensurePlayer(slot, { virtual = false, name } = {}) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_PLAYERS) return null;
+    if (name !== undefined) this.setName(slot, name);
+    let player = this.players.get(slot);
+    if (!player) {
+      player = {
+        slot,
+        name: this.getName(slot),
+        present: virtual,
+        virtual,
+        game: new BowlingGame({
+          onEvent: (event) => this.handleGameEvent(event, slot),
+        }),
+      };
+      this.players.set(slot, player);
+      this.onEvent({ type: 'join', slot, name: player.name });
+    }
+    if (virtual) {
+      player.virtual = true;
+      player.present = true;
+    }
+    return player;
+  }
+
+  addPlayers(slots) {
+    const added = [];
+    for (const slot of [...new Set(slots)].sort((a, b) => a - b)) {
+      const before = this.players.has(slot);
+      const player = this.ensurePlayer(slot);
+      if (player) player.present = true;
+      if (!before && player) added.push(player);
+    }
+    return added;
+  }
+
+  activePlayer() {
+    return this.players.get(this.activeSlot) || null;
+  }
+
+  isAvailable(player) {
+    return !!player && (player.virtual || player.present);
+  }
+
+  isComplete() {
+    const roster = [...this.players.values()].filter((player) => this.isAvailable(player));
+    return roster.length > 0 && roster.every((player) => player.game.state === 'complete');
+  }
+
+  reset() {
+    for (const player of this.players.values()) player.game.reset();
+    this.started = false;
+    this.activeSlot = null;
+  }
+
+  start() {
+    if (![...this.players.values()].some((player) => this.isAvailable(player))) {
+      this.ensurePlayer(0, { virtual: true });
+    }
+    this.started = true;
+    this.activeSlot = this.nextAvailableAfter(null);
+    this.onEvent({
+      type: 'start',
+      activeSlot: this.activeSlot,
+      players: this.players.size,
+    });
+    return this.activeSlot !== null;
+  }
+
+  nextAvailableAfter(slot) {
+    const order = [...this.players.keys()].sort((a, b) => a - b);
+    if (order.length === 0) return null;
+    const start = slot === null || slot === undefined ? -1 : order.indexOf(slot);
+    for (let step = 1; step <= order.length; step += 1) {
+      const candidateSlot = order[(start + step) % order.length];
+      if (slot !== null && slot !== undefined && candidateSlot === slot) continue;
+      const player = this.players.get(candidateSlot);
+      if (this.isAvailable(player) && player.game.state !== 'complete') return candidateSlot;
+    }
+    return null;
+  }
+
+  syncPresence(slots) {
+    const occupied = new Set(slots);
+    this.addPlayers([...occupied]);
+    for (const player of this.players.values()) {
+      player.present = player.virtual || occupied.has(player.slot);
+    }
+    if (!this.started) return;
+
+    const active = this.activePlayer();
+    const midFrame = active && active.game.frames[active.game.frame].length > 0;
+    if (active && this.isAvailable(active) && midFrame && active.game.state !== 'complete') return;
+    this.activeSlot = this.nextAvailableAfter(active ? active.slot : null);
+    this.onEvent({ type: 'turn', activeSlot: this.activeSlot, reason: 'presence' });
+  }
+
+  handleGameEvent(event, slot) {
+    const player = this.players.get(slot);
+    if (!player) return;
+    if (this.started && event.type === 'result') {
+      const turnOver = player.game.state === 'complete' || player.game.frame !== event.frame;
+      if (turnOver) {
+        const next = this.nextAvailableAfter(slot);
+        this.activeSlot = next !== null
+          ? next
+          : (player.game.state !== 'complete' && this.isAvailable(player) ? slot : null);
+      }
+    }
+    this.onEvent({
+      ...event,
+      slot,
+      activeSlot: this.activeSlot,
+      playerComplete: player.game.state === 'complete',
+      complete: this.isComplete(),
+    });
+  }
+
+  standings() {
+    return [...this.players.values()]
+      .map((player) => ({
+        slot: player.slot,
+        name: player.name,
+        total: player.game.score().total,
+        frame: player.game.frame,
+        complete: player.game.state === 'complete',
+        present: player.present,
+        virtual: player.virtual,
+      }))
+      .sort((a, b) => b.total - a.total || a.slot - b.slot);
   }
 }

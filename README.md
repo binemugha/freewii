@@ -54,7 +54,7 @@ play.
 | --- | --- | --- |
 | 🏎️ **[Mario Kart](games/mario-kart/README.md)** | Hold your phone sideways to steer, drift, boost and use items. The linked guide covers controls and included assets. | 1 human + 7 CPU racers |
 | 🍉 **[Fruit Ninja](games/fruit-ninja/)** | Swing to slice fruit, dodge bombs and build combos. | Up to 4 |
-| 🎳 **[Bowling](games/bowling/)** | Point to aim and swing to bowl through a full ten-frame game. | 1 |
+| 🎳 **[Bowling](games/bowling/)** | Point to aim and swing to bowl through a full ten-frame game. | Up to 4 |
 | 👾 **[Alien Attack](games/alien-attack/)** | Tilt to fly and press A to fire. | 1 |
 | 🎯 **[Shooting Range](games/shooting-range/)** | Point to aim and swing to bowl through a full ten-frame game. | 1 |
 | 🎨 **[Sketch](games/drawing/)** | Point to aim and swing to bowl through a full ten-frame game. | 1 |
